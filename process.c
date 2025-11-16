@@ -4,7 +4,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
-#include <stdlib.h>
+#include <stdlib.h> // <-- ADDED for system()
 #include <string.h>
 #include <errno.h>
 #include <sys/mount.h>
@@ -19,25 +19,35 @@
 #define BASE_IMAGE_PATH "./images/alpine"
 #define CONTAINER_PATH "./containers"
 
-// glibc doesn't provide a wrapper for pivot_root
 int pivot_root(const char* new_root, const char* put_old) {
     return syscall(SYS_pivot_root, new_root, put_old);
 }
 
-/**
- * child_function - This runs *inside* the new namespaces.
- * arg: A pointer to a ChildConfig struct
- */
 int child_function(void* arg) {
     ChildConfig* config = (ChildConfig*)arg;
     char** cmd_argv = config->argv;
     
     char pivot_root_path[256];
     char old_root_path[256];
-    
-    // Use the PID to create a unique container ID
     char container_id_str[32];
-    snprintf(container_id_str, sizeof(container_id_str), "%d", getpid());
+    
+    // --- NEW NETWORK VARS ---
+    char veth_guest[32];
+    char ip_str[32];
+    char cmd[256];
+    
+    // --- NEW: READ NETWORK INFO FIRST ---
+    // Read the guest interface name from the pipe
+    if (read(config->read_fd, veth_guest, 32) <= 0) {
+        perror("read veth_guest from pipe"); return 1;
+    }
+    // Read the IP address from the pipe
+    if (read(config->read_fd, ip_str, 32) <= 0) {
+        perror("read ip_str from pipe"); return 1;
+    }
+    // --- END NEW ---
+
+    snprintf(container_id_str, sizeof(container_id_str), "%d", getpid()); // getpid() is 1
 
     // 1. Make mount namespace private
     if (mount(NULL, "/", NULL, MS_PRIVATE | MS_REC, NULL) != 0) {
@@ -52,37 +62,24 @@ int child_function(void* arg) {
         printf("Setting up OverlayFS...\n");
         char upper_dir[256], work_dir[256], merged_dir[256], mount_opts[512];
         char container_dir[256];
-
-        // Create paths for this container
         snprintf(container_dir, sizeof(container_dir), "%s/%s", CONTAINER_PATH, container_id_str);
         snprintf(upper_dir, sizeof(upper_dir), "%s/upper", container_dir);
         snprintf(work_dir, sizeof(work_dir), "%s/work", container_dir);
         snprintf(merged_dir, sizeof(merged_dir), "%s/merged", container_dir);
-        
-        // Create the directories
-        mkdir(container_dir, 0755); // e.g., ./containers/12345
+        mkdir(container_dir, 0755); 
         mkdir(upper_dir, 0755);
         mkdir(work_dir, 0755);
         mkdir(merged_dir, 0755);
-
-        // Format mount options: "lowerdir=./images/alpine,upperdir=./containers/12345/upper,workdir=./containers/12345/work"
         snprintf(mount_opts, sizeof(mount_opts), "lowerdir=%s,upperdir=%s,workdir=%s",
                  BASE_IMAGE_PATH, upper_dir, work_dir);
-
-        // Mount OverlayFS
         if (mount("overlay", merged_dir, "overlay", 0, mount_opts) != 0) {
             perror("mount overlayfs");
             return 1;
         }
-        
-        // The new root is the 'merged' dir
         snprintf(pivot_root_path, sizeof(pivot_root_path), "%s", merged_dir);
     } else {
         printf("Using simple bind mount (no overlay)...\n");
-        // The new root is the base image itself
         snprintf(pivot_root_path, sizeof(pivot_root_path), "%s", BASE_IMAGE_PATH);
-        
-        // Bind mount the new root to itself (required for pivot_root)
         if (mount(pivot_root_path, pivot_root_path, "bind", MS_BIND | MS_REC, NULL) != 0) {
             perror("bind mount new root");
             return 1;
@@ -133,22 +130,47 @@ int child_function(void* arg) {
     }
     
     // 10. Force unmount "ghost" /dev and mount our own
-    umount2("/dev", MNT_DETACH); // We don't care if this fails
+    umount2("/dev", MNT_DETACH); 
     if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) != 0) {
         perror("mount /dev");
         return 1;
     }
 
-    // --- Wait for parent signal ---
+    // --- NEW: CONFIGURE NETWORK (CHILD) ---
+    // This happens *after* mounts but *before* waiting for the 'go' signal
+    printf("Configuring network...\n");
+    const char* gateway = "10.0.0.1";
+
+    // 1. Bring up loopback interface
+    if(system("ip link set lo up") != 0) { perror("ip link set lo up"); }
+    
+    // 2. Rename guest interface to 'eth0'
+    snprintf(cmd, 256, "ip link set %s name eth0", veth_guest); // veth_guest is "vg-..."
+    if(system(cmd) != 0) { perror("ip link set name"); }
+    
+    // 3. Assign IP address (e.g., "10.0.0.2/24")
+    char ip_addr_with_mask[32];
+    snprintf(ip_addr_with_mask, 32, "%s/24", ip_str);
+    snprintf(cmd, 256, "ip addr add %s dev eth0", ip_addr_with_mask);
+    if(system(cmd) != 0) { perror("ip addr add"); }
+    
+    // 4. Turn on 'eth0'
+    if(system("ip link set eth0 up") != 0) { perror("ip link set eth0 up"); }
+    
+    // 5. Set default gateway
+    snprintf(cmd, 256, "ip route add default via %s", gateway);
+    if(system(cmd) != 0) { perror("ip route add default"); }
+    // --- END NEW ---
+    
+    // --- Wait for parent 'go' signal (this is now the *third* read) ---
     printf("Setup complete. Waiting for parent to signal...\n");
     char buf;
-    if (read(config->read_fd, &buf, 1) != 1) {
-        perror("read from pipe");
+    if (read(config->read_fd, &buf, 1) != 1) { 
+        perror("read 'go' signal from pipe");
         return 1;
     }
     close(config->read_fd);
     printf("...Parent signaled. Executing command.\n");
-    // --- End Wait ---
     
     // 11. Execute the user's command
     if (execvp(cmd_argv[0], cmd_argv) != 0) {
@@ -172,8 +194,8 @@ pid_t spawn_child(ChildConfig* config) {
     }
     void* stack_top = child_stack + STACK_SIZE;
 
-    // Define the flags for clone()
-    int flags = CLONE_NEWPID | CLONE_NEWUTS | CLONE_NEWNS | SIGCHLD;
+    // --- NEW: Added CLONE_NEWNET ---
+    int flags = CLONE_NEWPID | CLONE_NEWUTS | CLONE_NEWNS | SIGCHLD | CLONE_NEWNET;
 
     // Pass the config struct as the argument to child_function
     pid_t pid = clone(child_function, stack_top, flags, (void*)config);

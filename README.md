@@ -79,6 +79,8 @@ sudo ./c-docker run /bin/sh
 
 # Run a shell with a 100MB memory limit
 sudo ./c-docker run --mem 104857600 /bin/sh
+sudo ./c-docker run --mem 10485760 /bin/sh/ #10mb
+sudo ./c-docker run --mem 209715200 /bin/sh #20mb
 
 # Run a shell using OverlayFS
 sudo ./c-docker run --overlay /bin/sh
