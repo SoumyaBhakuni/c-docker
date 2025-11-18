@@ -11,6 +11,12 @@ typedef struct {
     char** argv;   // The command to run (e.g., ["/bin/sh", NULL])
     int read_fd; // The read-end of the sync pipe
     bool use_overlay; // Flag for Step 3
+    
+    // --- THIS IS THE FIX (Phase 3.2) ---
+    char* volume_host_path;
+    char* volume_guest_path;
+    // --- END FIX ---
+
 } ChildConfig;
 
 // This will be the entry point for the child process.
