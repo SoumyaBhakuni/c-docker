@@ -1,10 +1,10 @@
-// process.c
+// process.c (Final Version - All Fixes)
 
 #define _GNU_SOURCE
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
-#include <stdlib.h> // <-- ADDED for system()
+#include <stdlib.h> 
 #include <string.h>
 #include <errno.h>
 #include <sys/mount.h>
@@ -12,12 +12,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <stdbool.h>
+#include <fcntl.h> 
 
 #include "process.h"
 
 #define STACK_SIZE (1024 * 1024) 
 #define BASE_IMAGE_PATH "./images/alpine"
 #define CONTAINER_PATH "./containers"
+#define LOG_DIR_PATH "/tmp/c-docker-logs" // <-- Fix 2: Log path
 
 int pivot_root(const char* new_root, const char* put_old) {
     return syscall(SYS_pivot_root, new_root, put_old);
@@ -31,25 +33,24 @@ int child_function(void* arg) {
     char old_root_path[256];
     char container_id_str[32];
     
-    // --- NEW NETWORK VARS ---
     char veth_guest[32];
     char ip_str[32];
+    char host_pid_str[32]; 
     char cmd[256];
     
-    // --- NEW: READ NETWORK INFO FIRST ---
-    // Read the guest interface name from the pipe
+    // Read all 4 items from the pipe
     if (read(config->read_fd, veth_guest, 32) <= 0) {
         perror("read veth_guest from pipe"); return 1;
     }
-    // Read the IP address from the pipe
     if (read(config->read_fd, ip_str, 32) <= 0) {
         perror("read ip_str from pipe"); return 1;
     }
-    // --- END NEW ---
+    if (read(config->read_fd, host_pid_str, 32) <= 0) {
+        perror("read host_pid_str from pipe"); return 1;
+    }
 
-    snprintf(container_id_str, sizeof(container_id_str), "%d", getpid()); // getpid() is 1
+    snprintf(container_id_str, sizeof(container_id_str), "%d", getpid()); // 1
 
-    // 1. Make mount namespace private
     if (mount(NULL, "/", NULL, MS_PRIVATE | MS_REC, NULL) != 0) {
         perror("mount / private recursive");
         return 1;
@@ -57,7 +58,7 @@ int child_function(void* arg) {
 
     printf("Inside container (PID: %d)\n", getpid());
 
-    // 2. Setup Filesystem (Step 3: OverlayFS or Step 1: Bind)
+    // Setup Filesystem (OverlayFS or Bind)
     if (config->use_overlay) {
         printf("Setting up OverlayFS...\n");
         char upper_dir[256], work_dir[256], merged_dir[256], mount_opts[512];
@@ -85,84 +86,80 @@ int child_function(void* arg) {
             return 1;
         }
     }
+
+    // --- Fix 2: Mount host log dir into container's staging fs ---
+    char log_guest_path[512];
+    snprintf(log_guest_path, sizeof(log_guest_path), "%s%s", pivot_root_path, LOG_DIR_PATH);
+    mkdir(log_guest_path, 0755); 
+    if (mount(LOG_DIR_PATH, log_guest_path, "bind", MS_BIND | MS_REC, NULL) != 0) {
+        perror("mount bind log dir");
+    }
+    // --- END FIX ---
     
-    // 3. Create .old_root directory
+    // Mount User's volume
+    if (config->volume_host_path && config->volume_guest_path) {
+        printf("Setting up volume mount: %s -> %s\n", config->volume_host_path, config->volume_guest_path);
+        char full_guest_path[512];
+        snprintf(full_guest_path, sizeof(full_guest_path), "%s%s", pivot_root_path, config->volume_guest_path);
+        mkdir(full_guest_path, 0755); 
+        if (mount(config->volume_host_path, full_guest_path, "bind", MS_BIND | MS_REC, NULL) != 0) {
+            perror("mount bind volume");
+            return 1;
+        }
+    }
+
+    // Pivot Root
     snprintf(old_root_path, sizeof(old_root_path), "%s/.old_root", pivot_root_path);
     if (mkdir(old_root_path, 0755) != 0 && errno != EEXIST) {
         perror("mkdir .old_root");
         return 1;
     }
-
-    // 4. Pivot Root!
     if (pivot_root(pivot_root_path, old_root_path) != 0) {
         perror("pivot_root");
         return 1;
     }
-
-    // 5. Change to the new root
     if (chdir("/") != 0) {
         perror("chdir to new root");
         return 1;
     }
-
-    // 6. Unmount the old root
     if (umount2("/.old_root", MNT_DETACH) != 0) {
         perror("umount .old_root");
         return 1;
     }
-    
-    // 7. Remove the temporary directory
     if (rmdir("/.old_root") != 0) {
         perror("rmdir .old_root");
         return 1;
     }
 
-    // 8. Set Hostname
+    // Mount virtual filesystems
     if (sethostname("c-docker-01", 12) != 0) {
         perror("sethostname");
         return 1;
     }
-
-    // 9. Mount /proc
     if (mount("proc", "/proc", "proc", 0, NULL) != 0) {
         perror("mount /proc");
         return 1;
     }
-    
-    // 10. Force unmount "ghost" /dev and mount our own
     umount2("/dev", MNT_DETACH); 
     if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) != 0) {
         perror("mount /dev");
         return 1;
     }
 
-    // --- NEW: CONFIGURE NETWORK (CHILD) ---
-    // This happens *after* mounts but *before* waiting for the 'go' signal
+    // Configure Network
     printf("Configuring network...\n");
-    const char* gateway = "10.0.0.1";
-
-    // 1. Bring up loopback interface
-    if(system("ip link set lo up") != 0) { perror("ip link set lo up"); }
-    
-    // 2. Rename guest interface to 'eth0'
-    snprintf(cmd, 256, "ip link set %s name eth0", veth_guest); // veth_guest is "vg-..."
+    system("ip link set lo up");
+    snprintf(cmd, 256, "ip link set %s name eth0", veth_guest); 
     if(system(cmd) != 0) { perror("ip link set name"); }
-    
-    // 3. Assign IP address (e.g., "10.0.0.2/24")
     char ip_addr_with_mask[32];
     snprintf(ip_addr_with_mask, 32, "%s/24", ip_str);
     snprintf(cmd, 256, "ip addr add %s dev eth0", ip_addr_with_mask);
     if(system(cmd) != 0) { perror("ip addr add"); }
-    
-    // 4. Turn on 'eth0'
-    if(system("ip link set eth0 up") != 0) { perror("ip link set eth0 up"); }
-    
-    // 5. Set default gateway
-    snprintf(cmd, 256, "ip route add default via %s", gateway);
+    system("ip link set eth0 up");
+    snprintf(cmd, 256, "ip route add default via 10.0.0.1");
     if(system(cmd) != 0) { perror("ip route add default"); }
-    // --- END NEW ---
     
-    // --- Wait for parent 'go' signal (this is now the *third* read) ---
+    // Wait for parent 'go' signal
     printf("Setup complete. Waiting for parent to signal...\n");
     char buf;
     if (read(config->read_fd, &buf, 1) != 1) { 
@@ -170,11 +167,28 @@ int child_function(void* arg) {
         return 1;
     }
     close(config->read_fd);
-    printf("...Parent signaled. Executing command.\n");
     
-    // 11. Execute the user's command
+    // Redirect stdout/stderr to log file
+    char log_path[256];
+    // This path now correctly points to the mounted host directory
+    snprintf(log_path, sizeof(log_path), "%s/%s.log", LOG_DIR_PATH, host_pid_str);
+    
+    int log_fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (log_fd < 0) {
+        perror("open log file");
+    } else {
+        printf("Redirecting stdout/stderr to %s\n", log_path);
+        dup2(log_fd, 1); // Redirect stdout
+        dup2(log_fd, 2); // Redirect stderr
+        close(log_fd);
+        printf("--- Container Log Started ---\n");
+    }
+    
+    // Execute the user's command
+    printf("...Parent signaled. Executing command.\n");
     if (execvp(cmd_argv[0], cmd_argv) != 0) {
         perror("execvp");
+        printf("Failed to execute: %s\n", cmd_argv[0]);
         return 1;
     }
 
@@ -182,10 +196,6 @@ int child_function(void* arg) {
 }
 
 
-/**
- * spawn_child - Sets up and spawns the container process.
- * config: The pointer to the ChildConfig struct
- */
 pid_t spawn_child(ChildConfig* config) {
     void* child_stack = malloc(STACK_SIZE);
     if (!child_stack) {
@@ -193,11 +203,7 @@ pid_t spawn_child(ChildConfig* config) {
         return -1;
     }
     void* stack_top = child_stack + STACK_SIZE;
-
-    // --- NEW: Added CLONE_NEWNET ---
     int flags = CLONE_NEWPID | CLONE_NEWUTS | CLONE_NEWNS | SIGCHLD | CLONE_NEWNET;
-
-    // Pass the config struct as the argument to child_function
     pid_t pid = clone(child_function, stack_top, flags, (void*)config);
 
     if (pid < 0) {
@@ -205,6 +211,5 @@ pid_t spawn_child(ChildConfig* config) {
         free(child_stack);
         return -1;
     }
-
     return pid;
 }
